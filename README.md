@@ -14,7 +14,7 @@ it are built one PR each. Built so far: tokens, tones, text roles (M1); glass, c
 - `Package.swift`: the products `ScshafeTokens` (generated tokens) and
   `ScshafeComponents` (styles and components); provisional names.
 - `tokens/sui-tokens.json`: the committed snapshot of the `@scshafe/ui`
-  token registry (0.9.0), the same schema as scshafe-qt's; it is the
+  token registry (0.10.0), the same schema as scshafe-qt's; it is the
   `sui-tokens.json` asset published on the matching scshafe-ui release.
 - `tools/gen_tokens.py`: keeps the snapshot and the generated Swift in step
   with the registry (`--refresh --from-release <tag>`, `--check`).
