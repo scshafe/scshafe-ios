@@ -41,6 +41,11 @@ jobs:
       - name: Verify (dev.toml [verify] command)
         run: |
           ./scripts/verify
+      # Owner decision 2 (docs/design.md): CI compares the committed snapshot
+      # with the scshafe-ui release asset it came from, by hash.
+      - name: Compare the snapshot with its scshafe-ui release asset
+        run: |
+          python3 tools/gen_tokens.py --check --from-release
 
   ios:
     runs-on: macos-26

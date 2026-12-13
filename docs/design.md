@@ -52,9 +52,9 @@ tools/gen_tokens.py              snapshot reader and Swift emitter
 ## 3. Token pipeline
 
 ```
-scshafe-ui registry (tag v0.9.0)
-   -- node, tools/gen_tokens.py --refresh --from DIR -->  tokens/sui-tokens.json
-   -- tools/gen_tokens.py (stdlib Python)              -->  Sources/ScshafeTokens/*.generated.swift
+scshafe-ui release asset (sui-tokens.json on a release tag)
+   -- tools/gen_tokens.py --refresh --from-release -->  tokens/sui-tokens.json
+   -- tools/gen_tokens.py (stdlib Python)          -->  Sources/ScshafeTokens/*.generated.swift
 ```
 
 - The snapshot half is already in the skeleton (schema 1, `registryHash`,
@@ -63,9 +63,10 @@ scshafe-ui registry (tag v0.9.0)
   machine) fails when the snapshot is invalid or a generated file differs
   from what the generator would write. Generated files carry a header with the
   source version and registry hash, and are never edited by hand.
-- **No local scshafe-ui is ever read implicitly.** `--refresh` needs
-  `--from DIR` or `$SCSHAFE_UI_DIR` and checks the version in DIR against the
-  release asked for, as the skeleton already does.
+- **No local scshafe-ui is ever read implicitly.** `--refresh --from-release`
+  reads the published asset (owner decision 2); the interim `--from DIR`
+  reader still needs `--from DIR` or `$SCSHAFE_UI_DIR` and checks the version
+  in DIR against the release asked for, as the skeleton already does.
 - A token bump is one commit: snapshot and generated files together, with
   the new source version in the commit subject and the CHANGELOG.
 - The Swift emitter emits **resolved** values: `var(--sui-blue)` aliases are

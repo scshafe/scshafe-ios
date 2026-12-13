@@ -2,11 +2,11 @@
 """Keep scshafe-ios's design tokens in step with @scshafe/ui's token registry.
 
 A port of scshafe-qt's tools/gen_tokens.py (same snapshot, schema 1). Pipeline
-(stdlib only; Node is needed only to read a registry):
+(stdlib only; Node is needed only to read a registry checkout):
 
-    @scshafe/ui ./tokens export (lib/tokens.js) or src/tokens.ts
-        -- node, --refresh -->  tokens/sui-tokens.json   (committed snapshot)
-        -- this script     -->  the generated Swift sources (committed)
+    @scshafe/ui release asset (sui-tokens.json on a release)
+        -- --refresh --from-release -->  tokens/sui-tokens.json   (committed snapshot)
+        -- this script              -->  the generated Swift sources (committed)
 
 Colours are delivered as generated Swift (dynamic UIColor providers; owner
 decision 1, docs/design.md). The generated files are Sources/ScshafeTokens/
@@ -16,18 +16,27 @@ when a registry is given, compares the snapshot with that registry.
 
 Usage:
     python3 tools/gen_tokens.py                 # regenerate the outputs from the snapshot
+    python3 tools/gen_tokens.py --refresh --from-release [TAG]
+                                                # snapshot + outputs from the scshafe-ui release asset
+                                                # (TAG: a release tag like v0.10.0, or `latest`, default latest)
+    python3 tools/gen_tokens.py --check --from-release [TAG]
+                                                # compare the snapshot with the release asset (default TAG:
+                                                # the snapshot's own version; `latest` detects drift)
     python3 tools/gen_tokens.py --refresh --from DIR
-                                                # re-read the registry, rewrite snapshot + outputs
+                                                # re-read a registry checkout, rewrite snapshot + outputs
     python3 tools/gen_tokens.py --check         # fail if the snapshot or an output is stale
 
-The registry is located with --from DIR, else $SCSHAFE_UI_DIR. DIR is a source
-checkout of scshafe-ui at the release to use (for example a fresh
+Owner decision 2 (docs/design.md): the snapshot comes from the sui-tokens.json
+asset published on each scshafe-ui release, so scshafe-ios and scshafe-qt read
+one artefact and cannot drift. --from DIR instead reads a registry checkout
+with Node (the interim reader, kept as a fallback). DIR is a source checkout of
+scshafe-ui at the release to use (for example a fresh
 `git clone --depth 1 --branch v0.9.0 https://github.com/scshafe/scshafe-ui`)
 or an installed package (node_modules/@scshafe/ui). Unlike scshafe-qt there is
 no fallback to a sibling ../scshafe-ui checkout: a stale local checkout must
-never be read by accident. --check says it skipped the registry comparison
-when no registry is given (CI has none); --require-source turns the skip into
-a failure.
+never be read by accident. --check says it skipped the source comparison when
+no source is given (local runs have none); --require-source turns the skip
+into a failure.
 """
 
 from __future__ import annotations
@@ -39,6 +48,8 @@ import os
 import re
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -140,6 +151,44 @@ def registry_hash(data: dict) -> str:
     canonical = {"reducedMotionDuration": data["reducedMotionDuration"], "tokens": data["tokens"]}
     blob = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return "sha256:" + hashlib.sha256(blob.encode()).hexdigest()
+
+
+# --------------------------------------------------------------------------
+# Release asset (owner decision 2: scshafe-ui publishes the snapshot)
+# --------------------------------------------------------------------------
+
+ASSET_NAME = "sui-tokens.json"
+RELEASES = "https://github.com/scshafe/scshafe-ui/releases"
+
+
+def release_asset_url(tag: str) -> str:
+    """The published snapshot asset of a scshafe-ui release; tag `latest` is the newest release."""
+    if tag == "latest":
+        return f"{RELEASES}/latest/download/{ASSET_NAME}"
+    return f"{RELEASES}/download/{tag}/{ASSET_NAME}"
+
+
+def fetch_release_snapshot(tag: str) -> dict:
+    """Download and validate the snapshot published as a scshafe-ui release asset."""
+    url = release_asset_url(tag)
+    try:
+        with urllib.request.urlopen(url, timeout=60) as resp:
+            raw = resp.read()
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            raise GenError(f"no {ASSET_NAME} asset on scshafe-ui release {tag!r} ({url})") from exc
+        raise GenError(f"could not download {url}: HTTP {exc.code}") from exc
+    except urllib.error.URLError as exc:
+        raise GenError(f"could not download {url}: {exc.reason}") from exc
+    try:
+        snap = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise GenError(f"{url}: not JSON: {exc}") from exc
+    try:
+        validate(snap)
+    except GenError as exc:
+        raise GenError(f"{url}: {exc}") from exc
+    return snap
 
 
 # --------------------------------------------------------------------------
@@ -669,21 +718,38 @@ def main(argv: list[str] | None = None) -> int:
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="fail if the snapshot or a generated file is stale")
     mode.add_argument("--refresh", action="store_true", help="re-read the registry into the snapshot")
-    ap.add_argument("--from", dest="source", metavar="DIR", help="scshafe-ui checkout or installed package")
-    ap.add_argument("--require-source", action="store_true", help="with --check: fail if no registry is given")
+    source = ap.add_mutually_exclusive_group()
+    source.add_argument("--from", dest="source", metavar="DIR", help="scshafe-ui checkout or installed package")
+    source.add_argument(
+        "--from-release",
+        dest="release",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="TAG",
+        help=f"the published {ASSET_NAME} asset of a scshafe-ui release: a tag like v0.10.0, or `latest` "
+        "(default: latest with --refresh, the snapshot's own version with --check)",
+    )
+    ap.add_argument("--require-source", action="store_true", help="with --check: fail if no registry or release is given")
     args = ap.parse_args(argv)
 
     try:
         if args.refresh:
-            src = find_source(args.source)
-            if src is None:
-                raise GenError("no registry given: pass --from DIR or set SCSHAFE_UI_DIR")
-            snap = read_registry(src)
+            if args.release is not None:
+                tag = args.release or "latest"
+                snap = fetch_release_snapshot(tag)
+                where = f"the scshafe-ui release {tag} asset"
+            else:
+                src = find_source(args.source)
+                if src is None:
+                    raise GenError("no registry given: pass --from DIR, --from-release or set SCSHAFE_UI_DIR")
+                snap = read_registry(src)
+                where = str(src)
             SNAPSHOT.parent.mkdir(parents=True, exist_ok=True)
             SNAPSHOT.write_text(dump_snapshot(snap))
             written = write_outputs(snap)
             print(
-                f"refreshed {_rel(SNAPSHOT)} from {src} ({snap['source']['version']}, "
+                f"refreshed {_rel(SNAPSHOT)} from {where} ({snap['source']['version']}, "
                 f"{len(snap['tokens'])} tokens); wrote {len(written)} generated file(s)"
             )
             return 0
@@ -700,22 +766,35 @@ def main(argv: list[str] | None = None) -> int:
         for path, text in render_outputs(snap).items():
             if not path.is_file() or path.read_text() != text:
                 problems.append(f"{_rel(path)} is stale: run `python3 tools/gen_tokens.py`")
-        src = find_source(args.source)
-        if src is None:
-            msg = "no registry given (--from or $SCSHAFE_UI_DIR)"
-            if args.require_source:
-                problems.append(msg)
-            else:
-                print(f"note: {msg}; snapshot-vs-registry comparison skipped")
-        else:
-            live = read_registry(src)
+        if args.release is not None:
+            tag = args.release or "v" + snap["source"]["version"]
+            live = fetch_release_snapshot(tag)
             if live["registryHash"] != snap["registryHash"] or live["source"]["version"] != snap["source"]["version"]:
                 problems.append(
-                    f"snapshot is stale: {src} is {live['source']['version']} {live['registryHash']}, "
-                    f"snapshot has {snap['source']['version']} {snap['registryHash']}: run --refresh"
+                    f"snapshot is stale: the scshafe-ui release {tag} asset is "
+                    f"{live['source']['version']} {live['registryHash']}, "
+                    f"snapshot has {snap['source']['version']} {snap['registryHash']}: "
+                    f"run --refresh --from-release {tag}"
                 )
             else:
-                print(f"registry {src} matches the snapshot ({live['source']['version']}, {live['registryHash']})")
+                print(f"release asset {tag} matches the snapshot ({snap['source']['version']}, {snap['registryHash']})")
+        else:
+            src = find_source(args.source)
+            if src is None:
+                msg = "no registry given (--from or $SCSHAFE_UI_DIR)"
+                if args.require_source:
+                    problems.append(msg)
+                else:
+                    print(f"note: {msg}; snapshot-vs-registry comparison skipped")
+            else:
+                live = read_registry(src)
+                if live["registryHash"] != snap["registryHash"] or live["source"]["version"] != snap["source"]["version"]:
+                    problems.append(
+                        f"snapshot is stale: {src} is {live['source']['version']} {live['registryHash']}, "
+                        f"snapshot has {snap['source']['version']} {snap['registryHash']}: run --refresh"
+                    )
+                else:
+                    print(f"registry {src} matches the snapshot ({live['source']['version']}, {live['registryHash']})")
         if problems:
             for p in problems:
                 print(f"error: {p}", file=sys.stderr)

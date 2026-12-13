@@ -9,7 +9,9 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
+from unittest import mock
 
 from tools import gen_tokens as gen
 
@@ -222,6 +224,88 @@ class RegistryTest(unittest.TestCase):
             subprocess.run([*git, "commit", "-qm", "registry"], check=True)
             snap = gen.read_registry(root)
         self.assertRegex(snap["source"]["commit"], r"^[0-9a-f]{40}$")
+
+
+class ReleaseAssetTest(unittest.TestCase):
+    """The published sui-tokens.json asset (owner decision 2) as a snapshot source."""
+
+    def test_asset_urls(self):
+        self.assertEqual(
+            gen.release_asset_url("v0.10.0"),
+            "https://github.com/scshafe/scshafe-ui/releases/download/v0.10.0/sui-tokens.json",
+        )
+        self.assertEqual(
+            gen.release_asset_url("latest"),
+            "https://github.com/scshafe/scshafe-ui/releases/latest/download/sui-tokens.json",
+        )
+
+    def test_fetch_downloads_and_validates_the_asset(self):
+        snap = gen.load_snapshot()
+        body = gen.dump_snapshot(snap).encode()
+        with mock.patch("urllib.request.urlopen", return_value=io.BytesIO(body)):
+            got = gen.fetch_release_snapshot("v0.10.0")
+        self.assertEqual(got["source"]["version"], snap["source"]["version"])
+        self.assertEqual(got["registryHash"], snap["registryHash"])
+
+    def test_fetch_refuses_a_hand_edited_asset(self):
+        snap = gen.load_snapshot()
+        snap["tokens"][0]["light"] = "#000000"
+        body = gen.dump_snapshot(snap).encode()
+        with mock.patch("urllib.request.urlopen", return_value=io.BytesIO(body)):
+            with self.assertRaisesRegex(gen.GenError, "registryHash"):
+                gen.fetch_release_snapshot("v0.10.0")
+
+    def test_fetch_says_when_there_is_no_asset(self):
+        err = urllib.error.HTTPError("url", 404, "Not Found", None, None)
+        with mock.patch("urllib.request.urlopen", side_effect=err):
+            with self.assertRaisesRegex(gen.GenError, "no sui-tokens.json asset on scshafe-ui release 'v0.0.1'"):
+                gen.fetch_release_snapshot("v0.0.1")
+
+    def test_check_matches_the_release_asset_at_the_snapshot_version(self):
+        snap = gen.load_snapshot()
+        with mock.patch.object(gen, "fetch_release_snapshot", return_value=snap) as fetch:
+            code, out = run_main("--check", "--from-release", "--require-source")
+        self.assertEqual(code, 0, out)
+        fetch.assert_called_once_with("v" + snap["source"]["version"])
+        self.assertIn("matches the snapshot", out)
+
+    def test_check_reports_a_newer_release(self):
+        snap = gen.load_snapshot()
+        newer = json.loads(gen.dump_snapshot(snap))
+        newer["source"]["version"] = "9.9.9"
+        with mock.patch.object(gen, "fetch_release_snapshot", return_value=newer) as fetch:
+            code, out = run_main("--check", "--from-release", "latest")
+        self.assertEqual(code, 1, out)
+        fetch.assert_called_once_with("latest")
+        self.assertIn("snapshot is stale", out)
+        self.assertIn("9.9.9", out)
+
+    def test_check_reports_registry_drift(self):
+        snap = gen.load_snapshot()
+        changed = json.loads(gen.dump_snapshot(snap))
+        changed["tokens"][0]["light"] = "#000000"
+        changed["registryHash"] = gen.registry_hash(changed)
+        with mock.patch.object(gen, "fetch_release_snapshot", return_value=changed):
+            code, out = run_main("--check", "--from-release", "latest")
+        self.assertEqual(code, 1, out)
+        self.assertIn("snapshot is stale", out)
+
+    def test_refresh_from_the_release_asset(self):
+        snap = gen.load_snapshot()
+        newer = json.loads(gen.dump_snapshot(snap))
+        newer["source"]["version"] = "9.9.9"
+        saved = {gen.SNAPSHOT: gen.SNAPSHOT.read_text()}
+        saved.update({p: p.read_text() for p in gen.render_outputs(snap)})
+        try:
+            with mock.patch.object(gen, "fetch_release_snapshot", return_value=newer) as fetch:
+                code, out = run_main("--refresh", "--from-release")
+            self.assertEqual(code, 0, out)
+            fetch.assert_called_once_with("latest")
+            self.assertEqual(gen.load_snapshot()["source"]["version"], "9.9.9")
+            self.assertIn("9.9.9", out)
+        finally:
+            for path, text in saved.items():
+                path.write_text(text)
 
 
 if __name__ == "__main__":
