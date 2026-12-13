@@ -1,0 +1,68 @@
+name: Token drift
+
+# Owner decision 2 (docs/design.md): a weekly job compares the committed token
+# snapshot with the latest scshafe-ui release and opens an issue on drift. The
+# check exits 0 when the snapshot matches, 1 on drift, and 2 when it could not
+# tell (that fails the run instead of filing an issue). The run stays green
+# once the issue is open: the issue is the signal the design asks for.
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  drift:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Compare the snapshot with the latest scshafe-ui release
+        id: check
+        run: |
+          set +e
+          python3 tools/gen_tokens.py --check --from-release latest > "$RUNNER_TEMP/drift.txt" 2>&1
+          code=$?
+          set -e
+          cat "$RUNNER_TEMP/drift.txt"
+          if [ "$code" -eq 0 ]; then
+            echo "drift=false" >> "$GITHUB_OUTPUT"
+          elif [ "$code" -eq 1 ]; then
+            echo "drift=true" >> "$GITHUB_OUTPUT"
+          else
+            exit "$code"
+          fi
+      - name: Open an issue on drift
+        if: steps.check.outputs.drift == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          title="Token snapshot drift: scshafe-ui is newer than the snapshot"
+          if [ "$(gh issue list --state open --search "token snapshot drift in:title" --json number --jq 'length')" != "0" ]; then
+            echo "an issue about token snapshot drift is already open; nothing to do"
+            exit 0
+          fi
+          {
+            echo "The weekly drift check found the committed token snapshot behind the"
+            echo "latest scshafe-ui release. Nothing has been changed automatically."
+            echo
+            echo '```'
+            cat "$RUNNER_TEMP/drift.txt"
+            echo '```'
+            echo
+            echo "To refresh, on a branch, with the usual checks:"
+            echo
+            echo '```sh'
+            echo "python3 tools/gen_tokens.py --refresh --from-release"
+            echo "./scripts/verify"
+            echo '```'
+          } > "$RUNNER_TEMP/issue.md"
+          gh issue create --title "$title" --body-file "$RUNNER_TEMP/issue.md"
